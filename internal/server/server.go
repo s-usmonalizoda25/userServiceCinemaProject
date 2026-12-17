@@ -19,7 +19,16 @@ import (
 
 type ctxKey string
 
-const userIDKey ctxKey = "user_id"
+const (
+	userIDKey ctxKey = "user_id"
+	roleKey   ctxKey = "role"
+)
+
+// Методы, которые доступны без токена.
+var publicMethods = map[string]bool{
+	userpb.UserService_Add_FullMethodName:   true,
+	userpb.UserService_Login_FullMethodName: true,
+}
 
 type Server struct {
 	userpb.UnimplementedUserServiceServer
@@ -34,6 +43,33 @@ func New(log *zap.Logger, svc *service.Service) *Server {
 	}
 }
 
+// toStatus переводит ошибки сервиса в gRPC-коды. Внутренние детали наружу не отдаём.
+func (s *Server) toStatus(err error) error {
+	switch {
+	case errors.Is(err, service.ErrInvalidInput):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, repository.ErrEmailExists):
+		return status.Error(codes.AlreadyExists, err.Error())
+	case errors.Is(err, repository.ErrNotFound):
+		return status.Error(codes.NotFound, "user not found")
+	case errors.Is(err, service.ErrInvalidCredentials):
+		return status.Error(codes.Unauthenticated, err.Error())
+	default:
+		s.log.Error("internal error", zap.Error(err))
+		return status.Error(codes.Internal, "internal error")
+	}
+}
+
+// canAccess — пользователь может работать только со своим профилем, админ — с любым.
+func canAccess(ctx context.Context, targetID int64) bool {
+	callerID, ok := ctx.Value(userIDKey).(int64)
+	if !ok {
+		return false
+	}
+	role, _ := ctx.Value(roleKey).(int32)
+	return role == models.RoleAdmin || callerID == targetID
+}
+
 func (s *Server) Add(ctx context.Context, req *userpb.CreateUserRequest) (*userpb.CreateUserResponse, error) {
 	user := &models.User{
 		Name:     req.Name,
@@ -41,27 +77,25 @@ func (s *Server) Add(ctx context.Context, req *userpb.CreateUserRequest) (*userp
 		Phone:    req.Phone,
 		Password: req.Password,
 		Age:      req.Age,
-		Role:     1,
+		Role:     models.RoleUser,
 	}
 
 	id, err := s.svc.CreateUser(ctx, user)
 	if err != nil {
-		if err.Error() == "email already exists" {
-			return nil, status.Error(codes.AlreadyExists, err.Error())
-		}
-		return nil, status.Error(codes.Internal, err.Error())
+		return nil, s.toStatus(err)
 	}
 
 	return &userpb.CreateUserResponse{Id: id}, nil
 }
 
 func (s *Server) GetByID(ctx context.Context, req *userpb.GetUserRequest) (*userpb.GetUserResponse, error) {
+	if !canAccess(ctx, req.Id) {
+		return nil, status.Error(codes.PermissionDenied, "access denied")
+	}
+
 	user, err := s.svc.GetUser(ctx, req.Id)
 	if err != nil {
-		if errors.Is(err, repository.ErrNotFound) {
-			return nil, status.Error(codes.NotFound, "user not found")
-		}
-		return nil, status.Error(codes.Internal, "internal error")
+		return nil, s.toStatus(err)
 	}
 
 	return &userpb.GetUserResponse{
@@ -75,15 +109,18 @@ func (s *Server) GetByID(ctx context.Context, req *userpb.GetUserRequest) (*user
 }
 
 func (s *Server) Update(ctx context.Context, req *userpb.UpdateUserRequest) (*userpb.UpdateUserResponse, error) {
+	if !canAccess(ctx, req.Id) {
+		return nil, status.Error(codes.PermissionDenied, "access denied")
+	}
+
 	user := &models.User{
 		ID:    req.Id,
 		Name:  req.Name,
 		Phone: req.Phone,
 	}
 
-	err := s.svc.UpdateUser(ctx, user)
-	if err != nil {
-		return &userpb.UpdateUserResponse{Code: 500, Message: "failed to update"}, err
+	if err := s.svc.UpdateUser(ctx, user); err != nil {
+		return nil, s.toStatus(err)
 	}
 	return &userpb.UpdateUserResponse{Code: 200, Message: "success"}, nil
 }
@@ -91,7 +128,7 @@ func (s *Server) Update(ctx context.Context, req *userpb.UpdateUserRequest) (*us
 func (s *Server) Login(ctx context.Context, req *userpb.LoginRequest) (*userpb.LoginResponse, error) {
 	user, err := s.svc.Login(ctx, req.Email, req.Password)
 	if err != nil {
-		return nil, status.Error(codes.Unauthenticated, "invalid email or password")
+		return nil, s.toStatus(err)
 	}
 
 	accessToken, refreshToken, err := token.GenerateTokens(user.ID, user.Role)
@@ -108,29 +145,32 @@ func (s *Server) Login(ctx context.Context, req *userpb.LoginRequest) (*userpb.L
 	}, nil
 }
 
+// AuthInterceptor проверяет access-токен и кладёт id и роль пользователя в контекст.
 func AuthInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-	if info.FullMethod == "/user.v1.UserService/Add" || info.FullMethod == "/user.v1.UserService/Login" {
+	if publicMethods[info.FullMethod] {
 		return handler(ctx, req)
 	}
 
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
-		return nil, status.Errorf(codes.Unauthenticated, "metadata is not provided")
+		return nil, status.Error(codes.Unauthenticated, "metadata is not provided")
 	}
 
 	values := md.Get("authorization")
 	if len(values) == 0 {
-		return nil, status.Errorf(codes.Unauthenticated, "authorization token is not provided")
+		return nil, status.Error(codes.Unauthenticated, "authorization token is not provided")
 	}
 
 	tokenString := strings.TrimPrefix(values[0], "Bearer ")
 
-	claims, err := token.ValidateToken(tokenString)
+	claims, err := token.ValidateAccessToken(tokenString)
 	if err != nil {
-		return nil, status.Errorf(codes.Unauthenticated, "invalid token: %v", err)
+		// Причину не раскрываем клиенту — только общий ответ.
+		return nil, status.Error(codes.Unauthenticated, "invalid token")
 	}
 
-	newCtx := context.WithValue(ctx, userIDKey, claims.UserID)
+	ctx = context.WithValue(ctx, userIDKey, claims.UserID)
+	ctx = context.WithValue(ctx, roleKey, claims.Role)
 
-	return handler(newCtx, req)
+	return handler(ctx, req)
 }

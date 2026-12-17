@@ -1,12 +1,29 @@
 package token
 
 import (
+	"errors"
 	"os"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
 
+const (
+	TypeAccess  = "access"
+	TypeRefresh = "refresh"
+
+	accessTTL  = 15 * time.Minute
+	refreshTTL = 7 * 24 * time.Hour
+
+	secretEnv = "JWT_SECRET_KEY"
+)
+
+var (
+	ErrWrongTokenType = errors.New("wrong token type")
+	ErrNoSecret       = errors.New(secretEnv + " is not set")
+)
+
+// Claims — содержимое наших JWT. Формат полей совпадает с тем, что читает api-gateway.
 type Claims struct {
 	UserID int64  `json:"user_id"`
 	Role   int32  `json:"role"`
@@ -14,53 +31,73 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
-func GenerateTokens(userID int64, role int32) (string, string, error) {
-	secretKey := []byte(os.Getenv("JWT_SECRET_KEY"))
-
-	accessToken := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"user_id": userID,
-		"role":    role,
-		"type":    "access",
-		"exp":     time.Now().Add(time.Minute * 15).Unix(),
-	})
-	accessString, err := accessToken.SignedString(secretKey)
-	if err != nil {
-		return "", "", err
+func secret() ([]byte, error) {
+	s := os.Getenv(secretEnv)
+	if s == "" {
+		// Пустой ключ = любой может подписать токен. Лучше упасть, чем так работать.
+		return nil, ErrNoSecret
 	}
-
-	refreshToken := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"user_id": userID,
-		"role":    role,
-		"type":    "refresh",
-		"exp":     time.Now().Add(time.Hour * 24 * 7).Unix(),
-	})
-	refreshString, err := refreshToken.SignedString(secretKey)
-	if err != nil {
-		return "", "", err
-	}
-
-	return accessString, refreshString, nil
+	return []byte(s), nil
 }
 
-func ValidateToken(tokenString string) (*Claims, error) {
-	secretKey := []byte(os.Getenv("JWT_SECRET_KEY"))
+// CheckSecret вызывается при старте, чтобы сервис не поднялся без ключа.
+func CheckSecret() error {
+	_, err := secret()
+	return err
+}
 
-	token, err := jwt.ParseWithClaims(
-		tokenString,
-		&Claims{},
-		func(token *jwt.Token) (interface{}, error) {
-			return secretKey, nil
+func sign(key []byte, userID int64, role int32, typ string, ttl time.Duration) (string, error) {
+	claims := Claims{
+		UserID: userID,
+		Role:   role,
+		Type:   typ,
+		RegisteredClaims: jwt.RegisteredClaims{
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
 		},
-		jwt.WithValidMethods([]string{"HS256"}),
-	)
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
+}
 
+func GenerateTokens(userID int64, role int32) (string, string, error) {
+	key, err := secret()
+	if err != nil {
+		return "", "", err
+	}
+
+	access, err := sign(key, userID, role, TypeAccess, accessTTL)
+	if err != nil {
+		return "", "", err
+	}
+	refresh, err := sign(key, userID, role, TypeRefresh, refreshTTL)
+	if err != nil {
+		return "", "", err
+	}
+	return access, refresh, nil
+}
+
+// ValidateAccessToken принимает только access-токены: refresh-токен живёт неделю
+// и не должен открывать доступ к методам сервиса.
+func ValidateAccessToken(tokenString string) (*Claims, error) {
+	key, err := secret()
 	if err != nil {
 		return nil, err
 	}
 
-	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
-		return claims, nil
+	claims := &Claims{}
+	_, err = jwt.ParseWithClaims(
+		tokenString,
+		claims,
+		func(*jwt.Token) (interface{}, error) { return key, nil },
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+	)
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, jwt.ErrInvalidKey
+	if claims.Type != TypeAccess {
+		return nil, ErrWrongTokenType
+	}
+	return claims, nil
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -30,16 +29,9 @@ func New(ctx context.Context, address string) (ICache, error) {
 		DB:       0,
 	})
 
-	ping := client.Ping(ctx)
-
-	log.Println("client.Ping():", ping)
-
-	pong, err := ping.Result()
-	if err != nil {
-		return nil, fmt.Errorf("redis ping failed: %v", err)
+	if err := client.Ping(ctx).Err(); err != nil {
+		return nil, fmt.Errorf("redis ping failed: %w", err)
 	}
-
-	log.Println("client.Ping():", pong)
 
 	return &cache{
 		client: client,
