@@ -19,6 +19,7 @@ import (
 	"github.com/s-usmonalizoda25/userServiceCinemaProject/internal/security"
 	"github.com/s-usmonalizoda25/userServiceCinemaProject/internal/server"
 	"github.com/s-usmonalizoda25/userServiceCinemaProject/internal/service"
+	"github.com/s-usmonalizoda25/userServiceCinemaProject/internal/token"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
@@ -33,6 +34,11 @@ func main() {
 
 	l := logger.New()
 	defer l.Sync()
+
+	// Без ключа JWT сервис не должен стартовать: пустым ключом может подписать кто угодно.
+	if err := token.CheckSecret(); err != nil {
+		l.Fatal("invalid config", zap.Error(err))
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -86,10 +92,17 @@ func main() {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
 
-	_, cancelShutdown := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelShutdown()
-
 	l.Info("shutting down server...")
-	grpcServer.GracefulStop()
+	// GracefulStop ждёт завершения текущих запросов; если они зависли — через 10 секунд обрываем.
+	stopped := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		grpcServer.Stop()
+	}
 	l.Info("server stopped")
 }
